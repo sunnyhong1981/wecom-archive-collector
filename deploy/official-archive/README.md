@@ -32,6 +32,8 @@ deploy/official-archive/
 `chatwoot-api-token` 使用有目标账号管理员权限的专用服务账号 Token；不使用个人会话 Cookie。
 采集器使用 api-access-token 认证头，Rails 会正常识别；使用连字符可避免部分 Nginx 配置丢弃下划线认证头。
 `archive-secret` 是企业微信“会话内容存档”的 Secret，不是应用 Secret。
+若 gettoken 成功但存档接口返回 48002，可用 agent/list 查询当前凭证对应的应用；
+普通自建客服应用的 Secret 不能代替会话内容存档专用 Secret。此时无需更换 RSA 密钥。
 `private-keys.json` 参照同目录示例，键是企业微信公钥版本号，值是容器中的对应私钥绝对路径。
 只列实际存在的版本；轮换期间保留旧版本，修改映射后重启采集器。
 
@@ -122,4 +124,10 @@ GET 同一路径加 `/{stream_id}` 返回 cursor、last_polled_at、caught_up_at
 
 本地测试用 C ABI 测试替身和真实 RSA 密钥验证封装、资源释放、解密失败、游标重载及密钥版本。
 Chatwoot 验证脚本 `script/verify_rpa_archive.rb` 在事务回滚中测试 PostgreSQL、权限、去重、切换和消息路由，
-不会发送真实群消息。未配置官方凭证前，真实 SDK、官方授权范围和真实群端到端验证仍待完成。
+不会发送真实群消息。每个企业正式上线前还需用真实 SDK、授权成员和实际群完成验证。
+
+2026-10-14 的真实外部群验证已通过：官方拉取、RSA/SDK 解密、PostgreSQL 入库、按官方 ID 去重、
+重复提交拒绝、采集器重启续采，以及切换后的物流 AI 回复和 RPA 送达核验。
+首次采集样本从消息时间到入库约 4.78 秒；完整咨询样本入站约 7.50 秒，AI 生成约 13.35 秒，
+RPA 发送和送达核验约 11.56 秒。这是两个单次样本，不能视为吞吐或长期延迟指标。
+成员范围以 get_permit_user_list 的实际返回为准；此次实际生效 3 人，不代表已验证全部 18 人或 3000 群。
