@@ -30,15 +30,20 @@ deploy/official-archive/
 ```
 
 `chatwoot-api-token` 使用有目标账号管理员权限的专用服务账号 Token；不使用个人会话 Cookie。
+采集器使用 api-access-token 认证头，Rails 会正常识别；使用连字符可避免部分 Nginx 配置丢弃下划线认证头。
 `archive-secret` 是企业微信“会话内容存档”的 Secret，不是应用 Secret。
 `private-keys.json` 参照同目录示例，键是企业微信公钥版本号，值是容器中的对应私钥绝对路径。
 只列实际存在的版本；轮换期间保留旧版本，修改映射后重启采集器。
 
 SDK 从企业微信官方后台/官方文档取得，不从第三方仓库复制二进制。
+Linux x86_64 官方 SDK v3.0 下载地址（官方文档提供，OpenSSL 3.0 版）：
+https://wwcdn.weixin.qq.com/node/wwcomm/sdk_x86_v3_20250205.tgz 。
+压缩包中的 C_sdk/libWeWorkFinanceSdk_C.so 放到 sdk/ 根目录。
 本实现的 C ABI 对照 `WeWorkFinanceSdk_C.h`：GetChatData 从 seq+1 返回，DecryptData 不传 SDK 句柄。
 可参考官方文档 https://developer.work.weixin.qq.com/document/path/91774 。
 如 SDK 依赖额外系统库，先在镜像内用 `ldd /opt/wecom-sdk/libWeWorkFinanceSdk_C.so` 检查并按官方要求补齐。
-当前 Dockerfile 提供 libcurl4、libssl3、libstdc++6；未用真实企业 SDK 实测动态依赖。
+当前 Dockerfile 提供 libcurl4、libssl3、libstdc++6；上述官方 x86 SDK 已在服务器镜像中通过动态依赖检查和 Init 验证。
+企业权限、实际拉取和解密仍须使用对应会话存档 Secret、成员范围及私钥验证。
 
 企业微信后台还须配置采集服务器出口 IP 白名单、存档成员范围及所需外部联系人的同意状态。
 只有官方实际提供的记录能被采集，不能补回超过官方可拉取期限或未获授权的历史内容。

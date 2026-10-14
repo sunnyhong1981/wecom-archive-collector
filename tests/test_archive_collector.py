@@ -133,6 +133,11 @@ class ArchiveCollectorTests(unittest.TestCase):
         with self.assertRaises(CursorConflict):
             client.request('POST', '/1/batch', {})
 
+    def test_authentication_header_survives_reverse_proxies(self):
+        client = ChatwootArchiveClient('https://chatwoot.test', '871', 'test-token')
+        self.assertEqual(client.session.headers['api-access-token'], 'test-token')
+        self.assertNotIn('api_access_token', client.session.headers)
+
     def test_repeated_startup_does_not_silently_replace_staff_filter(self):
         client = ChatwootArchiveClient('https://chatwoot.test', '871', 'test-token')
         client.request = Mock(return_value={'id': 1, 'cursor': 99, 'staff_user_ids': ['existing-staff']})

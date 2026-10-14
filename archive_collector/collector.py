@@ -24,7 +24,7 @@ class ChatwootArchiveClient:
             raise ArchiveError('Use a plain Chatwoot base URL without credentials or query parameters')
         self.url = base_url.rstrip('/') + '/api/v1/accounts/' + str(int(account_id)) + '/rpa_archive_streams'
         self.session = requests.Session()
-        self.session.headers.update({'api_access_token': token, 'Accept': 'application/json'})
+        self.session.headers.update({'api-access-token': token, 'Accept': 'application/json'})
 
     def request(self, method, suffix='', data=None):
         response = self.session.request(method, self.url + suffix, json=data, timeout=(5, 45), allow_redirects=False)
