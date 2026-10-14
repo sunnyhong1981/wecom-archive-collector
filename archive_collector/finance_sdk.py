@@ -1,0 +1,83 @@
+import base64
+import ctypes
+import json
+from pathlib import Path
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+
+
+class ArchiveError(RuntimeError):
+    pass
+
+
+class FinanceSDK:
+    """Own the official C SDK handle and release every SDK-allocated slice."""
+
+    def __init__(self, library, corp_id, secret, private_keys):
+        self.lib = ctypes.CDLL(str(Path(library).resolve()))
+        self.private_keys = private_keys
+        self.keys = {}
+        signatures = {
+            'NewSdk': ([], ctypes.c_void_p),
+            'DestroySdk': ([ctypes.c_void_p], None),
+            'Init': ([ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p], ctypes.c_int),
+            'NewSlice': ([], ctypes.c_void_p),
+            'FreeSlice': ([ctypes.c_void_p], None),
+            'GetContentFromSlice': ([ctypes.c_void_p], ctypes.c_void_p),
+            'GetSliceLen': ([ctypes.c_void_p], ctypes.c_int),
+            'GetChatData': ([ctypes.c_void_p, ctypes.c_ulonglong, ctypes.c_uint,
+                             ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p], ctypes.c_int),
+            'DecryptData': ([ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p], ctypes.c_int),
+        }
+        for name, (arguments, result) in signatures.items():
+            function = getattr(self.lib, name)
+            function.argtypes, function.restype = arguments, result
+        self.handle = self.lib.NewSdk()
+        if not self.handle:
+            raise ArchiveError('Official SDK allocation failed')
+        code = self.lib.Init(self.handle, corp_id.encode(), secret.encode())
+        if code:
+            self.close()
+            raise ArchiveError(f'Official SDK Init failed: {code}')
+
+    def close(self):
+        if self.handle:
+            self.lib.DestroySdk(self.handle)
+            self.handle = None
+
+    def _result(self, operation, *arguments):
+        result = self.lib.NewSlice()
+        if not result:
+            raise ArchiveError('Official SDK slice allocation failed')
+        try:
+            code = operation(*arguments, result)
+            if code:
+                raise ArchiveError(f'Official SDK {operation.__name__} failed: {code}')
+            content = ctypes.string_at(self.lib.GetContentFromSlice(result), self.lib.GetSliceLen(result))
+            return json.loads(content)
+        finally:
+            self.lib.FreeSlice(result)
+
+    def fetch(self, after_seq, limit=100):
+        result = self._result(self.lib.GetChatData, self.handle, after_seq, limit, b'', b'', 20)
+        if result.get('errcode') != 0:
+            raise ArchiveError(f'Official archive request failed: {result.get("errcode")}')
+        entries = result.get('chatdata')
+        if not isinstance(entries, list):
+            raise ArchiveError('Official archive response has no chatdata array')
+        return entries
+
+    def decrypt(self, envelope):
+        version = str(envelope['publickey_ver'])
+        if version not in self.private_keys:
+            raise ArchiveError(f'Missing RSA private key for public key version {version}; cursor unchanged')
+        if version not in self.keys:
+            self.keys[version] = serialization.load_pem_private_key(Path(self.private_keys[version]).read_bytes(), password=None)
+        random_key = self.keys[version].decrypt(base64.b64decode(envelope['encrypt_random_key'], validate=True), padding.PKCS1v15())
+        if b'\x00' in random_key:
+            raise ArchiveError('Invalid decrypted archive random key')
+        data = self._result(self.lib.DecryptData, random_key, envelope['encrypt_chat_msg'].encode())
+        if not isinstance(data, dict) or ('msgid' in data and data['msgid'] != envelope['msgid']):
+            raise ArchiveError('Decrypted official message ID does not match its envelope')
+        return data

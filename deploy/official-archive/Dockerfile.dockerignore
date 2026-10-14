@@ -1,0 +1,7 @@
+**
+!archive_collector/
+!archive_collector/*.py
+!deploy/
+!deploy/official-archive/
+!deploy/official-archive/Dockerfile
+!deploy/official-archive/requirements.txt

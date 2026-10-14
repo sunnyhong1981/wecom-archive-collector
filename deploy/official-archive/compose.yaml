@@ -1,0 +1,24 @@
+services:
+  collector:
+    build:
+      context: ../..
+      dockerfile: deploy/official-archive/Dockerfile
+    platform: linux/amd64
+    init: true
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./secrets:/run/archive-secrets:ro
+      - ./sdk:/opt/wecom-sdk:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'

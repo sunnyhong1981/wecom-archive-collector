@@ -1,0 +1,144 @@
+import base64
+import ctypes
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import Mock
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+from archive_collector.collector import ChatwootArchiveClient, Collector, CursorConflict
+from archive_collector.finance_sdk import ArchiveError, FinanceSDK
+
+
+class ArchiveCollectorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.directory = Path(cls.temp.name)
+        cls.library = cls.directory / 'finance_sdk.so'
+        subprocess.run(['cc', '-shared', '-fPIC', str(Path(__file__).parent / 'fixtures/finance_sdk.c'),
+                        '-o', str(cls.library)], check=True, capture_output=True)
+        cls.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        cls.keyfile = cls.directory / 'v2.pem'
+        cls.keyfile.write_bytes(cls.key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                     serialization.NoEncryption()))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def setUp(self):
+        self.sdk = FinanceSDK(self.library, 'test-corp', 'test-secret', {'2': str(self.keyfile)})
+        self.addCleanup(self.sdk.close)
+        self.sdk.lib.SetChatData.argtypes = [ctypes.c_char_p]
+        self.sdk.lib.SetChatData(b'{"errcode":0,"chatdata":[]}')
+        self.client = Mock()
+        self.client.request.side_effect = lambda method, *args: {'cursor': 41 if method == 'GET' else 42}
+        self.collector = Collector(self.sdk, self.client, 3)
+        self.data = {'msgid': 'official-msg', 'msgtype': 'text', 'msgtime': 1791960000000, 'from': 'external-1',
+                     'roomid': 'room-1', 'action': 'send', 'text': {'content': '@AI customer question'}}
+        self.envelope = {'seq': 42, 'msgid': self.data['msgid'], 'publickey_ver': 2,
+                         'encrypt_chat_msg': json.dumps(self.data),
+                         'encrypt_random_key': base64.b64encode(self.key.public_key().encrypt(
+                             b'test-session-key', padding.PKCS1v15())).decode()}
+
+    def provide(self, envelopes):
+        self.sdk.lib.SetChatData(json.dumps({'errcode': 0, 'chatdata': envelopes}).encode())
+
+    def test_native_sdk_abi_rsa_key_version_and_batch_submission(self):
+        self.provide([self.envelope])
+        result = self.collector.cycle()
+        self.assertEqual(result, {'cursor': 42, 'collected': 1, 'caught_up': True})
+        self.client.request.assert_called_with('POST', '/3/batch', {'batch': {
+            'after_seq': 41, 'caught_up': True, 'events': [{'seq': 42, 'msgid': self.data['msgid'], 'data': self.data}]}})
+
+    def test_system_event_without_chat_fields_is_retained_using_envelope_id(self):
+        system = {**self.envelope, 'encrypt_chat_msg': json.dumps({'action': 'switch', 'open': True, 'user': 'staff-1'})}
+        self.provide([system])
+        self.collector.cycle()
+        event = self.client.request.call_args.args[2]['batch']['events'][0]
+        self.assertEqual(event['msgid'], self.data['msgid'])
+        self.assertEqual(event['data']['action'], 'switch')
+
+    def test_rotated_key_missing_does_not_advance_server_cursor(self):
+        self.provide([{**self.envelope, 'publickey_ver': 3}])
+        with self.assertRaisesRegex(ArchiveError, 'Missing RSA private key'):
+            self.collector.cycle()
+        self.assertEqual(self.client.request.call_count, 1)
+
+    def test_message_id_tampering_does_not_advance_cursor(self):
+        self.provide([{**self.envelope, 'msgid': 'different-id'}])
+        with self.assertRaisesRegex(ArchiveError, 'does not match'):
+            self.collector.cycle()
+        self.assertEqual(self.client.request.call_count, 1)
+
+    def test_decrypt_failure_does_not_skip_rest_of_page(self):
+        bad_key = base64.b64encode(self.key.public_key().encrypt(b'wrong-key', padding.PKCS1v15())).decode()
+        self.provide([self.envelope, {**self.envelope, 'seq': 43, 'encrypt_random_key': bad_key}])
+        with self.assertRaisesRegex(ArchiveError, '10006'):
+            self.collector.cycle()
+        self.assertEqual(self.client.request.call_count, 1)
+
+    def test_sdk_slices_are_freed_on_decrypt_failure(self):
+        before = self.sdk.lib.FreeCount()
+        self.provide([{**self.envelope, 'encrypt_random_key': base64.b64encode(
+            self.key.public_key().encrypt(b'wrong-key', padding.PKCS1v15())).decode()}])
+        with self.assertRaises(ArchiveError):
+            self.collector.cycle()
+        self.assertEqual(self.sdk.lib.FreeCount() - before, 2)
+
+    def test_empty_page_updates_caught_up_heartbeat(self):
+        self.collector.cycle()
+        self.client.request.assert_called_with('POST', '/3/batch', {'batch': {'after_seq': 41, 'caught_up': True, 'events': []}})
+
+    def test_out_of_order_sequences_fail_before_submission(self):
+        self.provide([{**self.envelope, 'seq': 41}])
+        with self.assertRaisesRegex(ArchiveError, 'strictly increasing'):
+            self.collector.cycle()
+        self.assertEqual(self.client.request.call_count, 1)
+
+    def test_server_cursor_is_reloaded_after_interrupted_submission(self):
+        self.provide([self.envelope])
+        self.client.request.side_effect = [{'cursor': 41}, TimeoutError(), {'cursor': 42}, {'cursor': 42}]
+        with self.assertRaises(TimeoutError):
+            self.collector.cycle()
+        self.provide([])
+        self.collector.cycle()
+        self.assertEqual(self.client.request.call_args.args[2]['batch']['after_seq'], 42)
+
+    def test_sdk_error_does_not_mark_collector_caught_up(self):
+        self.sdk.lib.SetChatData(b'{"errcode":10009,"chatdata":[]}')
+        with self.assertRaisesRegex(ArchiveError, '10009'):
+            self.collector.cycle()
+        self.assertEqual(self.client.request.call_count, 1)
+
+    def test_full_page_does_not_claim_backlog_is_drained(self):
+        self.collector.sdk = Mock()
+        self.collector.sdk.fetch.return_value = [{**self.envelope, 'seq': seq} for seq in range(42, 142)]
+        self.collector.sdk.decrypt.return_value = self.data
+        self.assertFalse(self.collector.cycle()['caught_up'])
+
+    def test_insecure_remote_url_is_rejected(self):
+        with self.assertRaisesRegex(ArchiveError, 'HTTPS'):
+            ChatwootArchiveClient('http://server.test', '871', 'test-token')
+
+    def test_http_cursor_conflict_is_distinct_from_failed_batch(self):
+        client = ChatwootArchiveClient('http://localhost:3000', '871', 'test-token')
+        client.session = Mock()
+        client.session.request.return_value.status_code = 409
+        with self.assertRaises(CursorConflict):
+            client.request('POST', '/1/batch', {})
+
+    def test_repeated_startup_does_not_silently_replace_staff_filter(self):
+        client = ChatwootArchiveClient('https://chatwoot.test', '871', 'test-token')
+        client.request = Mock(return_value={'id': 1, 'cursor': 99, 'staff_user_ids': ['existing-staff']})
+        with self.assertRaisesRegex(ArchiveError, 'differ'):
+            client.ensure_stream('test-corp', ['different-staff'])
+
+
+if __name__ == '__main__':
+    unittest.main()
