@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import sys
 import unittest
 from unittest.mock import Mock
 
@@ -14,6 +15,7 @@ from archive_collector.collector import ChatwootArchiveClient, Collector, Cursor
 from archive_collector.finance_sdk import ArchiveError, FinanceSDK
 
 
+@unittest.skipIf(sys.platform == 'win32', 'POSIX finance_sdk.so fixture requires a POSIX C compiler; server SDK tested on its native platform')
 class ArchiveCollectorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

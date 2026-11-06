@@ -81,3 +81,48 @@ class FinanceSDK:
         if not isinstance(data, dict) or ('msgid' in data and data['msgid'] != envelope['msgid']):
             raise ArchiveError('Decrypted official message ID does not match its envelope')
         return data
+
+    def download_media(self, sdkfileid, max_bytes=5 * 1024 * 1024):
+        """Download binary chunks with the ABI in WeWorkFinanceSdk_C.h."""
+        if not isinstance(sdkfileid, str) or not sdkfileid or '\x00' in sdkfileid:
+            raise ArchiveError('Invalid official media ID')
+        signatures = {
+            'NewMediaData': ([], ctypes.c_void_p),
+            'FreeMediaData': ([ctypes.c_void_p], None),
+            'GetMediaData': ([ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+                              ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p], ctypes.c_int),
+            'GetOutIndexBuf': ([ctypes.c_void_p], ctypes.c_void_p),
+            'GetData': ([ctypes.c_void_p], ctypes.c_void_p),
+            'GetIndexLen': ([ctypes.c_void_p], ctypes.c_int),
+            'GetDataLen': ([ctypes.c_void_p], ctypes.c_int),
+            'IsMediaDataFinish': ([ctypes.c_void_p], ctypes.c_int),
+        }
+        for name, (arguments, result) in signatures.items():
+            function = getattr(self.lib, name)
+            function.argtypes, function.restype = arguments, result
+        index, chunks, total = b'', [], 0
+        for _ in range(128):
+            media = self.lib.NewMediaData()
+            if not media:
+                raise ArchiveError('Official media allocation failed')
+            try:
+                code = self.lib.GetMediaData(self.handle, index, sdkfileid.encode(), b'', b'', 20, media)
+                if code:
+                    raise ArchiveError(f'Official media download failed: {code}')
+                length = self.lib.GetDataLen(media)
+                if length < 0 or total + length > max_bytes:
+                    raise ArchiveError('Official media exceeds the configured size limit')
+                chunk = ctypes.string_at(self.lib.GetData(media), length)
+                chunks.append(chunk)
+                total += length
+                if self.lib.IsMediaDataFinish(media):
+                    if total == 0:
+                        raise ArchiveError('Official media is empty')
+                    return b''.join(chunks)
+                next_index = ctypes.string_at(self.lib.GetOutIndexBuf(media), self.lib.GetIndexLen(media))
+                if not next_index or next_index == index or b'\x00' in next_index:
+                    raise ArchiveError('Official media download did not advance')
+                index = next_index
+            finally:
+                self.lib.FreeMediaData(media)
+        raise ArchiveError('Official media exceeded the chunk limit')

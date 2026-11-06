@@ -1,4 +1,7 @@
 import os
+import base64
+import hashlib
+import time
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -48,6 +51,7 @@ class CursorConflict(ArchiveError):
 class Collector:
     def __init__(self, sdk, client, stream_id):
         self.sdk, self.client, self.stream_id = sdk, client, stream_id
+        self.media_retries = {}
 
     def cycle(self):
         path = '/' + str(self.stream_id)
@@ -67,4 +71,41 @@ class Collector:
         # Decode the entire page before submitting it. A bad or rotated key cannot skip a message.
         result = self.client.request('POST', path + '/batch', {
             'batch': {'after_seq': cursor, 'caught_up': len(envelopes) < 100, 'events': events}})
-        return {'cursor': result['cursor'], 'collected': len(events), 'caught_up': len(envelopes) < 100}
+        report = {'cursor': result['cursor'], 'collected': len(events), 'caught_up': len(envelopes) < 100}
+        if stream.get('supports_file_media') is True:
+            report.update(self.sync_media())
+        return report
+
+    def sync_media(self):
+        path = '/' + str(self.stream_id)
+        pending = self.client.request('GET', path + '/pending_media').get('events', [])
+        completed, failed = 0, 0
+        for event in pending[:10]:
+            identity = str(event['id'])
+            count, retry_at = self.media_retries.get(identity, (0, 0))
+            if time.monotonic() < retry_at:
+                continue
+            try:
+                file = event['file']
+                if int(file.get('filesize', 0)) > 5 * 1024 * 1024:
+                    raise ArchiveError('Official file exceeds the configured size limit')
+                content = self.sdk.download_media(file['sdkfileid'])
+                declared = file.get('md5sum')
+                if declared and hashlib.md5(content).hexdigest().lower() != declared.lower():
+                    raise ArchiveError('Official file MD5 does not match')
+                if file.get('filesize') is not None and int(file['filesize']) != len(content):
+                    raise ArchiveError('Official file size does not match')
+                self.client.request('POST', path + '/events/' + identity + '/media', {
+                    'content_base64': base64.b64encode(content).decode('ascii'),
+                    'sha256': hashlib.sha256(content).hexdigest()})
+                self.media_retries.pop(identity, None)
+                completed += 1
+            except (ArchiveError, requests.RequestException, KeyError, ValueError):
+                failed += 1
+                self.media_retries[identity] = (count + 1, time.monotonic() + min(60, 2 ** min(count + 1, 6)))
+                # An attachment failure never rolls the text archive cursor back.
+                try:
+                    self.client.request('POST', path + '/events/' + identity + '/media', {'download_failed': True})
+                except (ArchiveError, requests.RequestException):
+                    pass
+        return {'media_completed': completed, 'media_pending_errors': failed}
