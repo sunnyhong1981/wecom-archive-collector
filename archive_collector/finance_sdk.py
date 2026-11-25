@@ -1,6 +1,7 @@
 import base64
 import ctypes
 import json
+import logging
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
@@ -55,7 +56,17 @@ class FinanceSDK:
             if code:
                 raise ArchiveError(f'Official SDK {operation.__name__} failed: {code}')
             content = ctypes.string_at(self.lib.GetContentFromSlice(result), self.lib.GetSliceLen(result))
-            return json.loads(content)
+            try:
+                return json.loads(content)
+            except json.JSONDecodeError as error:
+                # Official decrypted text can contain literal C0 characters in JSON
+                # strings. Preserve them; the HTTP JSON serializer escapes them again.
+                # Keep envelopes and all other malformed JSON fail-closed.
+                if operation.__name__ != 'DecryptData' or not error.msg.startswith('Invalid control character'):
+                    raise
+                decoded = json.loads(content, strict=False)
+                logging.warning('Normalized unescaped control characters in official decrypted JSON')
+                return decoded
         finally:
             self.lib.FreeSlice(result)
 

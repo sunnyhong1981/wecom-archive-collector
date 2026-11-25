@@ -91,6 +91,32 @@ class ArchiveCollectorTests(unittest.TestCase):
             self.collector.cycle()
         self.assertEqual(self.sdk.lib.FreeCount() - before, 2)
 
+    def test_unescaped_control_character_is_preserved_and_native_slices_freed(self):
+        text = json.dumps({**self.data, 'text': {'content': 'before\x0bafter'}}).replace('\\u000b', '\x0b')
+        before = self.sdk.lib.FreeCount()
+        self.provide([{**self.envelope, 'encrypt_chat_msg': text}])
+        self.collector.cycle()
+        event = self.client.request.call_args.args[2]['batch']['events'][0]
+        self.assertEqual(event['data']['text']['content'], 'before\x0bafter')
+        self.assertEqual(json.loads(json.dumps(event))['data'], event['data'])
+        self.assertEqual(self.sdk.lib.FreeCount() - before, 2)
+
+    def test_malformed_decrypted_json_does_not_advance_cursor(self):
+        self.provide([{**self.envelope, 'encrypt_chat_msg': '{broken'}])
+        before = self.sdk.lib.FreeCount()
+        with self.assertRaises(json.JSONDecodeError):
+            self.collector.cycle()
+        self.assertEqual(self.client.request.call_count, 1)
+        self.assertEqual(self.sdk.lib.FreeCount() - before, 2)
+
+    def test_outer_sdk_envelope_remains_strict(self):
+        self.sdk.lib.SetChatData(b'{"errcode":0,"chatdata":[],"unexpected":"a\x0bb"}')
+        before = self.sdk.lib.FreeCount()
+        with self.assertRaises(json.JSONDecodeError):
+            self.collector.cycle()
+        self.assertEqual(self.client.request.call_count, 1)
+        self.assertEqual(self.sdk.lib.FreeCount() - before, 1)
+
     def test_empty_page_updates_caught_up_heartbeat(self):
         self.collector.cycle()
         self.client.request.assert_called_with('POST', '/3/batch', {'batch': {'after_seq': 41, 'caught_up': True, 'events': []}})
