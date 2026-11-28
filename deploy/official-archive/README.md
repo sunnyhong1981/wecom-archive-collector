@@ -131,3 +131,19 @@ Chatwoot 验证脚本 `script/verify_rpa_archive.rb` 在事务回滚中测试 Po
 首次采集样本从消息时间到入库约 4.78 秒；完整咨询样本入站约 7.50 秒，AI 生成约 13.35 秒，
 RPA 发送和送达核验约 11.56 秒。这是两个单次样本，不能视为吞吐或长期延迟指标。
 成员范围以 get_permit_user_list 的实际返回为准；此次实际生效 3 人，不代表已验证全部 18 人或 3000 群。
+
+## 原生 systemd 部署的无进展保护
+
+`progress-watchdog.conf` 是原生 Linux systemd 服务的可选 drop-in，安装到
+`/etc/systemd/system/qunl-prod1-archive.service.d/progress-watchdog.conf` 后运行
+`systemctl daemon-reload` 并重启服务。主服务须配置 `Restart=always` 和 `RestartSec=10`。
+Docker Compose 部署不使用此文件。
+
+仅成功完成整批采集和提交后发送 watchdog 心跳；连续300秒没有成功周期时，
+systemd 终止旧进程并按主服务策略重启。空批次成功也算正常进展；错误和阻塞不会喂心跳。
+禁用 core dump，避免进程内存中的会话内容和凭证进入转储文件。
+服务启动时仍校验客服名单；采集端配置须与后台已有名单一致，不能通过重启覆盖后台名单。
+
+官方 `DecryptData` 返回的 JSON 字符串偶尔含未转义 C0 控制字符，采集器仅对这种解析错误
+允许原样保留字符，提交时由 JSON 序列化器转义。外层 SDK 响应、其他 JSON 格式错误和
+消息身份校验仍严格失败，不跳过消息、不手动推进游标。错误日志仅记录调用位置，不输出会话正文。
