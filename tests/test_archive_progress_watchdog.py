@@ -1,3 +1,4 @@
+import json
 import os
 import socket
 import tempfile
@@ -8,6 +9,20 @@ from archive_collector import __main__ as runner
 
 
 class ArchiveWatchdogTests(unittest.TestCase):
+    def test_status_reads_only_bound_stream_and_ignores_local_staff(self):
+        env = {'CHATWOOT_BASE_URL': 'https://example.test', 'CHATWOOT_ACCOUNT_ID': '1',
+               'WECOM_ARCHIVE_CORP_ID': 'test', 'WECOM_ARCHIVE_STREAM_ID': '54',
+               'WECOM_ARCHIVE_STAFF_IDS': 'invalid legacy JSON'}
+        stream = {'id': 54, 'corp_id': 'test', 'cursor': 123, 'staff_user_ids': ['private-id']}
+        with patch.dict(os.environ, env, clear=True), patch('sys.argv', ['collector', '--status']), \
+             patch.object(runner, 'secret_value', return_value='test'), patch.object(runner.signal, 'signal'), \
+             patch.object(runner.ChatwootArchiveClient, 'request', return_value=stream) as request, \
+             patch('builtins.print') as output:
+            runner.main()
+            request.assert_called_once_with('GET', '/54')
+            self.assertEqual(json.loads(output.call_args.args[0]),
+                             {'id': 54, 'cursor': 123, 'last_polled_at': None, 'caught_up_at': None})
+
     def test_progress_reaches_systemd_socket(self):
         with tempfile.TemporaryDirectory() as directory:
             address = directory + '/notify'
@@ -25,11 +40,12 @@ class ArchiveWatchdogTests(unittest.TestCase):
                 with open(keyfile, 'w') as file:
                     file.write('{}')
                 env = {'CHATWOOT_BASE_URL': 'https://example.test', 'CHATWOOT_ACCOUNT_ID': '1',
-                       'WECOM_ARCHIVE_CORP_ID': 'test', 'WECOM_ARCHIVE_PRIVATE_KEYS_FILE': keyfile,
+                       'WECOM_ARCHIVE_CORP_ID': 'test', 'WECOM_ARCHIVE_STREAM_ID': '54',
+                       'WECOM_ARCHIVE_PRIVATE_KEYS_FILE': keyfile,
                        'WECOM_ARCHIVE_SDK_LIBRARY': 'unused'}
                 sdk = Mock()
                 client = Mock()
-                client.ensure_stream.return_value = {'id': 54}
+                client.bound_stream.return_value = {'id': 54}
                 collector = Mock()
                 collector.cycle.return_value = {'cursor': 5, 'collected': 1, 'caught_up': True}
                 if failure:

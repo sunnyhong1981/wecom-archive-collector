@@ -38,9 +38,10 @@ class ArchiveCollectorTests(unittest.TestCase):
         self.addCleanup(self.sdk.close)
         self.sdk.lib.SetChatData.argtypes = [ctypes.c_char_p]
         self.sdk.lib.SetChatData(b'{"errcode":0,"chatdata":[]}')
-        self.client = Mock()
-        self.client.request.side_effect = lambda method, *args: {'cursor': 41 if method == 'GET' else 42}
-        self.collector = Collector(self.sdk, self.client, 3)
+        self.client = ChatwootArchiveClient('https://chatwoot.test', '871', 'test-token')
+        self.stream = {'id': 3, 'corp_id': 'test-corp', 'cursor': 41}
+        self.client.request = Mock(side_effect=lambda method, *args: self.stream if method == 'GET' else {'cursor': 42})
+        self.collector = Collector(self.sdk, self.client, 3, 'test-corp')
         self.data = {'msgid': 'official-msg', 'msgtype': 'text', 'msgtime': 1791960000000, 'from': 'external-1',
                      'roomid': 'room-1', 'action': 'send', 'text': {'content': '@AI customer question'}}
         self.envelope = {'seq': 42, 'msgid': self.data['msgid'], 'publickey_ver': 2,
@@ -131,7 +132,7 @@ class ArchiveCollectorTests(unittest.TestCase):
 
     def test_server_cursor_is_reloaded_after_interrupted_submission(self):
         self.provide([self.envelope])
-        self.client.request.side_effect = [{'cursor': 41}, TimeoutError(), {'cursor': 42}, {'cursor': 42}]
+        self.client.request.side_effect = [self.stream, TimeoutError(), dict(self.stream, cursor=42), {'cursor': 42}]
         with self.assertRaises(TimeoutError):
             self.collector.cycle()
         self.provide([])
@@ -166,11 +167,24 @@ class ArchiveCollectorTests(unittest.TestCase):
         self.assertEqual(client.session.headers['api-access-token'], 'test-token')
         self.assertNotIn('api_access_token', client.session.headers)
 
-    def test_repeated_startup_does_not_silently_replace_staff_filter(self):
+    def test_server_staff_changes_do_not_block_polling_or_rewrite_stream(self):
         client = ChatwootArchiveClient('https://chatwoot.test', '871', 'test-token')
-        client.request = Mock(return_value={'id': 1, 'cursor': 99, 'staff_user_ids': ['existing-staff']})
-        with self.assertRaisesRegex(ArchiveError, 'differ'):
-            client.ensure_stream('test-corp', ['different-staff'])
+        for attrs in ({}, {'staff_user_ids': []}, {'staff_user_ids': ['new-robot']}):
+            with self.subTest(attrs=attrs):
+                client.request = Mock(return_value={'id': 1, 'corp_id': 'test-corp', 'cursor': 99, **attrs})
+                self.assertEqual(client.bound_stream('test-corp', 1)['cursor'], 99)
+                client.request.assert_called_once_with('GET', '/1')
+
+    def test_bad_binding_fails_before_sdk_access(self):
+        client = ChatwootArchiveClient('https://chatwoot.test', '871', 'test-token')
+        for attrs in ({'id': 2}, {'corp_id': 'other'}, {'cursor': -1}, {'cursor': True}, {'cursor': '99'}):
+            with self.subTest(attrs=attrs):
+                sdk = Mock()
+                client.request = Mock(return_value={'id': 1, 'corp_id': 'test-corp', 'cursor': 99, **attrs})
+                with self.assertRaises(ArchiveError):
+                    Collector(sdk, client, 1, 'test-corp').cycle()
+                sdk.fetch.assert_not_called()
+                client.request.assert_called_once_with('GET', '/1')
 
 
 if __name__ == '__main__':

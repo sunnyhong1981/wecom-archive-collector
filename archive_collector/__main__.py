@@ -38,16 +38,16 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     client = ChatwootArchiveClient(os.environ['CHATWOOT_BASE_URL'], os.environ['CHATWOOT_ACCOUNT_ID'], secret_value('CHATWOOT_API_TOKEN'))
-    staff = json.loads(os.environ.get('WECOM_ARCHIVE_STAFF_IDS', '[]'))
-    stream = client.ensure_stream(os.environ['WECOM_ARCHIVE_CORP_ID'], staff)
+    corp_id = os.environ['WECOM_ARCHIVE_CORP_ID']
+    stream = client.bound_stream(corp_id, int(os.environ['WECOM_ARCHIVE_STREAM_ID']))
     if args.status:
-        data = client.request('GET', '/' + str(stream['id']))
+        data = {k: stream.get(k) for k in ('id', 'cursor', 'last_polled_at', 'caught_up_at')}
         print(json.dumps(data, ensure_ascii=False))
         return
     private_keys = json.loads(Path(os.environ['WECOM_ARCHIVE_PRIVATE_KEYS_FILE']).read_text())
     sdk = FinanceSDK(os.environ['WECOM_ARCHIVE_SDK_LIBRARY'], os.environ['WECOM_ARCHIVE_CORP_ID'],
                      secret_value('WECOM_ARCHIVE_SECRET'), private_keys)
-    collector = Collector(sdk, client, stream['id'])
+    collector = Collector(sdk, client, stream['id'], corp_id)
     failures = 0
     try:
         while not stop.is_set():

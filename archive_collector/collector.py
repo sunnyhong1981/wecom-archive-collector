@@ -37,10 +37,14 @@ class ChatwootArchiveClient:
             raise ArchiveError(f'Chatwoot archive endpoint returned HTTP {response.status_code}')
         return response.json()
 
-    def ensure_stream(self, corp_id, staff_user_ids):
-        stream = self.request('POST', data={'stream': {'corp_id': corp_id, 'staff_user_ids': staff_user_ids}})
-        if set(stream['staff_user_ids']) != set(staff_user_ids):
-            raise ArchiveError('Configured staff IDs differ from the persisted stream; update the server settings explicitly')
+    def bound_stream(self, corp_id, stream_id):
+        if not corp_id or type(stream_id) is not int or stream_id < 1:
+            raise ArchiveError('Invalid official stream binding')
+        stream = self.request('GET', '/' + str(stream_id))
+        if (not isinstance(stream, dict) or stream.get('corp_id') != corp_id
+                or type(stream.get('id')) is not int or stream['id'] != stream_id
+                or type(stream.get('cursor')) is not int or stream['cursor'] < 0):
+            raise ArchiveError('Wrong archive corporation, stream or cursor')
         return stream
 
 
@@ -49,13 +53,14 @@ class CursorConflict(ArchiveError):
 
 
 class Collector:
-    def __init__(self, sdk, client, stream_id):
+    def __init__(self, sdk, client, stream_id, corp_id):
         self.sdk, self.client, self.stream_id = sdk, client, stream_id
+        self.corp_id = corp_id
         self.media_retries = {}
 
     def cycle(self):
         path = '/' + str(self.stream_id)
-        stream = self.client.request('GET', path)
+        stream = self.client.bound_stream(self.corp_id, self.stream_id)
         cursor = stream['cursor']
         envelopes = self.sdk.fetch(cursor, limit=100)
         if len(envelopes) > 100:
