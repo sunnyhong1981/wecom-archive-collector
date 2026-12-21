@@ -2,6 +2,8 @@ import base64
 import ctypes
 import json
 import logging
+import os
+from .archive_journal import persist_envelopes
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
@@ -18,6 +20,7 @@ class FinanceSDK:
     def __init__(self, library, corp_id, secret, private_keys):
         self.lib = ctypes.CDLL(str(Path(library).resolve()))
         self.private_keys = private_keys
+        self.proxy = os.environ.get("WECOM_ARCHIVE_SDK_PROXY", "").encode()
         self.keys = {}
         signatures = {
             'NewSdk': ([], ctypes.c_void_p),
@@ -71,12 +74,13 @@ class FinanceSDK:
             self.lib.FreeSlice(result)
 
     def fetch(self, after_seq, limit=100):
-        result = self._result(self.lib.GetChatData, self.handle, after_seq, limit, b'', b'', 20)
+        result = self._result(self.lib.GetChatData, self.handle, after_seq, limit, self.proxy, b'', 20)
         if result.get('errcode') != 0:
             raise ArchiveError(f'Official archive request failed: {result.get("errcode")}')
         entries = result.get('chatdata')
         if not isinstance(entries, list):
             raise ArchiveError('Official archive response has no chatdata array')
+        persist_envelopes(os.environ.get("WECOM_ARCHIVE_STORE"), entries)
         return entries
 
     def decrypt(self, envelope):
@@ -117,7 +121,7 @@ class FinanceSDK:
             if not media:
                 raise ArchiveError('Official media allocation failed')
             try:
-                code = self.lib.GetMediaData(self.handle, index, sdkfileid.encode(), b'', b'', 20, media)
+                code = self.lib.GetMediaData(self.handle, index, sdkfileid.encode(), self.proxy, b'', 20, media)
                 if code:
                     raise ArchiveError(f'Official media download failed: {code}')
                 length = self.lib.GetDataLen(media)

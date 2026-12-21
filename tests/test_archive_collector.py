@@ -1,12 +1,13 @@
 import base64
 import ctypes
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import sys
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
@@ -34,6 +35,9 @@ class ArchiveCollectorTests(unittest.TestCase):
         cls.temp.cleanup()
 
     def setUp(self):
+        env = patch.dict(os.environ, {'WECOM_ARCHIVE_STORE': '', 'WECOM_ARCHIVE_SDK_PROXY': ''})
+        env.start()
+        self.addCleanup(env.stop)
         self.sdk = FinanceSDK(self.library, 'test-corp', 'test-secret', {'2': str(self.keyfile)})
         self.addCleanup(self.sdk.close)
         self.sdk.lib.SetChatData.argtypes = [ctypes.c_char_p]
@@ -58,6 +62,35 @@ class ArchiveCollectorTests(unittest.TestCase):
         self.assertEqual(result, {'cursor': 42, 'collected': 1, 'caught_up': True})
         self.client.request.assert_called_with('POST', '/3/batch', {'batch': {
             'after_seq': 41, 'caught_up': True, 'events': [{'seq': 42, 'msgid': self.data['msgid'], 'data': self.data}]}})
+
+    def test_journal_preserves_original_envelope_on_retry_and_rejects_conflict(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, WECOM_ARCHIVE_STORE=directory):
+            self.provide([self.envelope])
+            self.sdk.fetch(41)
+            self.sdk.fetch(41)
+            [saved] = Path(directory).glob('*/*.json')
+            self.assertEqual(json.loads(saved.read_text()), self.envelope)
+            self.assertEqual(saved.stat().st_mode & 0o077, 0)
+            self.provide([dict(self.envelope, encrypt_chat_msg='different')])
+            with self.assertRaisesRegex(ValueError, 'journal identity conflict'):
+                self.collector.cycle()
+            self.client.request.assert_called_once_with('GET', '/3')
+            self.assertEqual(json.loads(saved.read_text()), self.envelope)
+
+    def test_journal_failure_prevents_cursor_submission(self):
+        self.provide([self.envelope])
+        with tempfile.NamedTemporaryFile() as file, patch.dict(os.environ, WECOM_ARCHIVE_STORE=file.name):
+            with self.assertRaises(OSError):
+                self.collector.cycle()
+        self.client.request.assert_called_once_with('GET', '/3')
+
+    def test_configured_proxy_is_passed_to_sdk(self):
+        with patch.dict(os.environ, WECOM_ARCHIVE_SDK_PROXY='127.0.0.1:8080'):
+            sdk = FinanceSDK(self.library, 'test-corp', 'test-secret', {})
+            self.addCleanup(sdk.close)
+        with patch.object(sdk, '_result', return_value={'errcode': 0, 'chatdata': []}) as call:
+            sdk.fetch(41)
+            self.assertEqual(call.call_args.args[4], b'127.0.0.1:8080')
 
     def test_system_event_without_chat_fields_is_retained_using_envelope_id(self):
         system = {**self.envelope, 'encrypt_chat_msg': json.dumps({'action': 'switch', 'open': True, 'user': 'staff-1'})}

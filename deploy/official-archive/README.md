@@ -7,8 +7,8 @@
 
 官方 GetChatData → 按公钥版本 RSA 解密随机密钥 → 官方 DecryptData → Chatwoot API → PostgreSQL。
 
-PostgreSQL 中 `rpa_archive_streams` 保存企业、员工过滤列表、已提交 seq 和心跳；
-`rpa_archive_events` 保存官方 msgid、seq、群 roomid、发送者 ID、原始解密 JSON、处理状态和关联消息。
+PostgreSQL 中 `wecom_archive_streams` 保存企业、兼容名单、已提交 seq 和心跳。
+`wecom_archive_events` 保存官方 msgid、seq、群 roomid、发送者 ID、原始解密 JSON、处理状态和关联消息。
 不在采集服务器另建 SQLite。消息与游标同一事务提交；断电或 HTTP 响应丢失后重新读取服务端游标。
 消息 ID 和 seq 都有唯一索引。密钥缺失、SDK 错误、解密错误不会跳过消息或推进游标。
 
@@ -57,10 +57,18 @@ https://wwcdn.weixin.qq.com/node/wwcomm/sdk_x86_v3_20250205.tgz 。
 容器以 UID/GID 10001 运行。私钥及 Secret 文件建议 root 属主、GID 10001、权限 0640，
 secrets 目录权限 0750，确保容器可读而其他用户不可读；不要使用 0777。
 
+## 加密消息留存和网络代理
+
+配置 `WECOM_ARCHIVE_STORE` 时，采集器先将官方加密消息按序号和消息 ID 摘要写入本地目录，再解密提交。重复采集相同内容时复用已有文件。相同标识的内容冲突或写盘失败会阻止提交本批次。目录应由服务账号单独使用，限制读取权限并监测容量。
+
+Compose 默认根文件系统只读。需要留存时，先准备归属 UID 10001 的持久目录，在 collector 的 volumes 中增加可写挂载（例如 `./archive-store:/var/lib/wecom-archive`），再将 `WECOM_ARCHIVE_STORE` 设为容器内路径。已有部署继续使用原目录。未设置此变量时采集器不写本地消息文件。
+
+如需通过代理访问企微，设置 `WECOM_ARCHIVE_SDK_PROXY`。该参数用于 SDK 拉取消息与媒体，Chatwoot 接口地址独立设置。
+
 ## 部署和观察模式测试
 
 先部署包含存档流接口的 Chatwoot 版本并执行迁移
-`20261014130000_create_rpa_archive_streams.rb`，再从本目录运行：
+`20261014130000_create_rpa_archive_streams.rb`，再从本目录运行以下命令。已有实例运行时只执行构建和 --status 检查。
 
 ```sh
 docker compose build
@@ -115,23 +123,9 @@ GET 同一路径加 `/{stream_id}` 返回 cursor、last_polled_at、caught_up_at
 回滚会清除旧激活信息，再切换到存档必须重新显式激活。采集器仍可观察入库。
 采集器离线不会自动启用第二个读屏入口，避免重复回复。
 
-## 规模边界
+## 验收
 
-官方拉取覆盖企业存档范围，不必轮流打开 3000 个群，但仍需按群绑定收件箱/工作流。
-当前 RPA 发送端仍为单群实例，未提供 3000 群的自动切群、发送任务分片或大规模吞吐保障。
-扩大自动回复范围前应完成发送端调度、排队和限流设计。此版本不宣称已支持 3000 群同时自动回复。
-
-## 已验证与待验证
-
-本地测试用 C ABI 测试替身和真实 RSA 密钥验证封装、资源释放、解密失败、游标重载及密钥版本。
-Chatwoot 验证脚本 `script/verify_rpa_archive.rb` 在事务回滚中测试 PostgreSQL、权限、去重、切换和消息路由，
-不会发送真实群消息。每个企业正式上线前还需用真实 SDK、授权成员和实际群完成验证。
-
-2026-10-14 的真实外部群验证已通过：官方拉取、RSA/SDK 解密、PostgreSQL 入库、按官方 ID 去重、
-重复提交拒绝、采集器重启续采，以及切换后的物流 AI 回复和 RPA 送达核验。
-首次采集样本从消息时间到入库约 4.78 秒；完整咨询样本入站约 7.50 秒，AI 生成约 13.35 秒，
-RPA 发送和送达核验约 11.56 秒。这是两个单次样本，不能视为吞吐或长期延迟指标。
-成员范围以 get_permit_user_list 的实际返回为准；此次实际生效 3 人，不代表已验证全部 18 人或 3000 群。
+测试入口见[仓库首页](../../README.md)。首次接入一个企业时，用已授权测试群确认消息入库、重复拉取去重和重启续采。发送和回执验证由对应的 Chatwoot 和 RPA 服务完成。
 
 ## 原生 systemd 部署的无进展保护
 
@@ -143,7 +137,7 @@ Docker Compose 部署不使用此文件。
 仅成功完成整批采集和提交后发送 watchdog 心跳；连续300秒没有成功周期时，
 systemd 终止旧进程并按主服务策略重启。空批次成功也算正常进展；错误和阻塞不会喂心跳。
 禁用 core dump，避免进程内存中的会话内容和凭证进入转储文件。
-服务启动时仍校验客服名单；采集端配置须与后台已有名单一致，不能通过重启覆盖后台名单。
+启动和每轮轮询都会核对企业、存档流和服务端游标。员工名单由服务端维护。
 
 官方 `DecryptData` 返回的 JSON 字符串偶尔含未转义 C0 控制字符，采集器仅对这种解析错误
 允许原样保留字符，提交时由 JSON 序列化器转义。外层 SDK 响应、其他 JSON 格式错误和
